@@ -1,4 +1,6 @@
 import XCTest
+import Carbon.HIToolbox
+import CoreGraphics
 @testable import TypeClipboardApp
 
 final class TypingEngineTests: XCTestCase {
@@ -13,5 +15,20 @@ final class TypingEngineTests: XCTestCase {
         } catch {
             XCTFail("Unexpected error: \(error)")
         }
+    }
+
+    func testLineBreaksMapToReturnKey() {
+        for character: Character in ["\n", "\r", "\r\n"] {
+            XCTAssertEqual(TypingEngine.specialKeyCode(for: character), CGKeyCode(kVK_Return))
+        }
+    }
+
+    func testTabMapsToTabKey() {
+        XCTAssertEqual(TypingEngine.specialKeyCode(for: "\t"), CGKeyCode(kVK_Tab))
+    }
+
+    func testRegularCharactersAreNotSpecialKeys() {
+        XCTAssertNil(TypingEngine.specialKeyCode(for: "a"))
+        XCTAssertNil(TypingEngine.specialKeyCode(for: " "))
     }
 }
