@@ -24,6 +24,12 @@ enum TypingEngineError: LocalizedError {
 final class TypingEngine {
     private let keyPressDuration: UInt64 = 15_000_000 // 15 ms between key down and key up
 
+    /// A character resolved against the active keyboard layout.
+    private struct KeyMapping {
+        let keyCode: CGKeyCode
+        let flags: CGEventFlags
+    }
+
     func type(text: String, characterDelay: Double, appendReturn: Bool) async throws {
         guard !text.isEmpty else { throw TypingEngineError.emptyBuffer }
         guard EventPostingPermission.isGranted() else { throw TypingEngineError.accessibilityDenied }
@@ -43,18 +49,123 @@ final class TypingEngine {
     private func send(character: Character, using source: CGEventSource?, interCharacterDelay delay: Double) async throws {
         var utf16Units = Array(String(character).utf16)
 
-        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+        // Resolve the character to a real key code plus modifier flags on the
+        // active keyboard layout. Some input paths ignore the attached Unicode
+        // string and interpret the raw key code and flags instead, so without
+        // this, shifted characters (uppercase, :, ?, etc.) were typed unshifted.
+        let mapping = keyMapping(for: character)
+        let virtualKey = mapping?.keyCode ?? 0
+
+        guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+              let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
             throw TypingEngineError.eventCreationFailed
+        }
+
+        if let flags = mapping?.flags, !flags.isEmpty {
+            keyDown.flags = flags
+            keyUp.flags = flags
         }
 
         keyDown.keyboardSetUnicodeString(stringLength: utf16Units.count, unicodeString: &utf16Units)
         keyUp.keyboardSetUnicodeString(stringLength: utf16Units.count, unicodeString: &utf16Units)
 
+        // VMs, remote consoles and some games ignore synthetic modifier flags
+        // and only react to real modifier key events, so physically press and
+        // release Shift/Option around the keystroke as well.
+        try await pressModifiers(mapping?.flags, using: source)
+
         keyDown.post(tap: .cghidEventTap)
         try await Task.sleep(nanoseconds: keyPressDuration)
         keyUp.post(tap: .cghidEventTap)
+
+        try await releaseModifiers(mapping?.flags, using: source)
         try await Task.sleep(nanoseconds: nanoseconds(for: delay))
+    }
+
+    private func pressModifiers(_ flags: CGEventFlags?, using source: CGEventSource?) async throws {
+        guard let flags, !flags.isEmpty else { return }
+        if flags.contains(.maskShift) {
+            try await tap(keyCode: CGKeyCode(kVK_Shift), down: true, using: source)
+        }
+        if flags.contains(.maskAlternate) {
+            try await tap(keyCode: CGKeyCode(kVK_Option), down: true, using: source)
+        }
+    }
+
+    private func releaseModifiers(_ flags: CGEventFlags?, using source: CGEventSource?) async throws {
+        guard let flags, !flags.isEmpty else { return }
+        if flags.contains(.maskAlternate) {
+            try await tap(keyCode: CGKeyCode(kVK_Option), down: false, using: source)
+        }
+        if flags.contains(.maskShift) {
+            try await tap(keyCode: CGKeyCode(kVK_Shift), down: false, using: source)
+        }
+    }
+
+    private func tap(keyCode: CGKeyCode, down: Bool, using source: CGEventSource?) async throws {
+        guard let event = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: down) else {
+            throw TypingEngineError.eventCreationFailed
+        }
+        event.post(tap: .cghidEventTap)
+        try await Task.sleep(nanoseconds: keyPressDuration)
+    }
+
+    /// Finds the key code and modifier flags that produce `character` on the
+    /// active keyboard layout, or `nil` when the character is not on the layout
+    /// (e.g. emoji), in which case the Unicode string fallback is used.
+    private func keyMapping(for character: Character) -> KeyMapping? {
+        guard let layout = currentKeyboardLayout() else { return nil }
+        let target = Array(String(character).utf16)
+        // UCKeyTranslate produces at most 4 UTF-16 units per keystroke.
+        guard !target.isEmpty, target.count <= 4 else { return nil }
+
+        // Try the plain key first, then shifted, optioned, and both combined,
+        // so the simplest mapping wins. UCKeyTranslate expects the classic
+        // low-byte modifier state (shift = 2, option = 8); Carbon's shiftKey/
+        // optionKey constants are high-byte event-flag forms (512/2048) and
+        // are silently ignored here.
+        let shift = UInt32(2), option = UInt32(8)
+        let combinations: [(modifiers: UInt32, flags: CGEventFlags)] = [
+            (0, []),
+            (shift, .maskShift),
+            (option, .maskAlternate),
+            (shift | option, [.maskShift, .maskAlternate]),
+        ]
+
+        for keyCode: UInt16 in 0..<128 {
+            for combination in combinations {
+                var deadKeyState: UInt32 = 0
+                var produced = [UniChar](repeating: 0, count: 4)
+                var length = 0
+                let status = UCKeyTranslate(
+                    layout,
+                    keyCode,
+                    UInt16(kUCKeyActionDown),
+                    combination.modifiers,
+                    UInt32(LMGetKbdType()),
+                    UInt32(kUCKeyTranslateNoDeadKeysMask),
+                    &deadKeyState,
+                    4,
+                    &length,
+                    &produced
+                )
+                guard status == noErr, length > 0 else { continue }
+                if Array(produced.prefix(length)) == target {
+                    return KeyMapping(keyCode: CGKeyCode(keyCode), flags: combination.flags)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func currentKeyboardLayout() -> UnsafePointer<UCKeyboardLayout>? {
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let dataPointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let layoutData = unsafeBitCast(dataPointer, to: CFData.self)
+        guard let bytes = CFDataGetBytePtr(layoutData) else { return nil }
+        return UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
     }
 
     private func sendReturn(using source: CGEventSource?, interCharacterDelay delay: Double) async throws {
