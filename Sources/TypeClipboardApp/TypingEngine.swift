@@ -38,11 +38,30 @@ final class TypingEngine {
         let eventSource = CGEventSource(stateID: .hidSystemState)
 
         for character in text {
-            try await send(character: character, using: eventSource, interCharacterDelay: sanitizedDelay)
+            if let keyCode = TypingEngine.specialKeyCode(for: character) {
+                try await sendKey(keyCode, using: eventSource, interCharacterDelay: sanitizedDelay)
+            } else {
+                try await send(character: character, using: eventSource, interCharacterDelay: sanitizedDelay)
+            }
         }
 
         if appendReturn {
-            try await sendReturn(using: eventSource, interCharacterDelay: sanitizedDelay)
+            try await sendKey(CGKeyCode(kVK_Return), using: eventSource, interCharacterDelay: sanitizedDelay)
+        }
+    }
+
+    /// Characters that must be sent as real key presses instead of Unicode strings.
+    /// Virtual machines and remote consoles forward the hardware key code to the guest
+    /// and ignore the attached Unicode string, so a newline sent as a Unicode string on
+    /// key code 0 never reaches the guest as Return (e.g. in nano it does nothing).
+    nonisolated static func specialKeyCode(for character: Character) -> CGKeyCode? {
+        switch character {
+        case "\n", "\r", "\r\n", "\u{2028}", "\u{2029}":
+            return CGKeyCode(kVK_Return)
+        case "\t":
+            return CGKeyCode(kVK_Tab)
+        default:
+            return nil
         }
     }
 
@@ -168,11 +187,15 @@ final class TypingEngine {
         return UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
     }
 
-    private func sendReturn(using source: CGEventSource?, interCharacterDelay delay: Double) async throws {
-        guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: false) else {
+    private func sendKey(_ keyCode: CGKeyCode, using source: CGEventSource?, interCharacterDelay delay: Double) async throws {
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             throw TypingEngineError.eventCreationFailed
         }
+
+        // Make sure no modifier (e.g. a still-held Shift) turns Return into Shift+Return.
+        down.flags = []
+        up.flags = []
 
         down.post(tap: .cghidEventTap)
         try await Task.sleep(nanoseconds: keyPressDuration)
