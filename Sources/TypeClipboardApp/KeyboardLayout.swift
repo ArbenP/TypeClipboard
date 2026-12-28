@@ -46,7 +46,7 @@ struct KeyboardLayout {
     // keys that produce them on every layout.
     private static func controlKeyStroke(for character: Character) -> KeyStroke? {
         switch character {
-        case "\n", "\r":
+        case "\n", "\r", "\r\n", "\u{2028}", "\u{2029}":
             return KeyStroke(keyCode: CGKeyCode(kVK_Return), modifiers: [])
         case "\t":
             return KeyStroke(keyCode: CGKeyCode(kVK_Tab), modifiers: [])

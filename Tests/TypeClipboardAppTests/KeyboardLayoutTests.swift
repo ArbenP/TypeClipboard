@@ -7,8 +7,10 @@ final class KeyboardLayoutTests: XCTestCase {
     func testControlCharactersResolveWithoutLayoutData() {
         let layout = KeyboardLayout(table: [:])
 
-        XCTAssertEqual(layout.keyStroke(for: "\n"), KeyStroke(keyCode: CGKeyCode(kVK_Return), modifiers: []))
-        XCTAssertEqual(layout.keyStroke(for: "\r"), KeyStroke(keyCode: CGKeyCode(kVK_Return), modifiers: []))
+        let plainReturn = KeyStroke(keyCode: CGKeyCode(kVK_Return), modifiers: [])
+        for newline: Character in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            XCTAssertEqual(layout.keyStroke(for: newline), plainReturn, "Failed for \(newline.debugDescription)")
+        }
         XCTAssertEqual(layout.keyStroke(for: "\t"), KeyStroke(keyCode: CGKeyCode(kVK_Tab), modifiers: []))
     }
 
